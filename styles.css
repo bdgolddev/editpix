@@ -589,6 +589,10 @@ input:focus-visible,
   max-width:calc(100% - 48px);
   max-height:calc(100% - 48px);
   border-radius:2px;
+  box-shadow:none;
+}
+
+#canvas.has-content{
   box-shadow:var(--shadow-image);
 }
 
