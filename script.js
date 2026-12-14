@@ -93,6 +93,8 @@ SLIDERS.forEach(([key, label, min, max]) => {
 
     slidersBox.appendChild(el);
 
+    paintRange(document.getElementById(key));
+
     document.getElementById(key)
         .addEventListener("input", e => {
 
@@ -117,6 +119,30 @@ function updateValue(key) {
     document.getElementById(key + "Value")
         .textContent = fmt(settings[key]);
 
+    paintRange(document.getElementById(key));
+
+}
+
+
+/*
+  Fluent slider: the filled part of the track is drawn by CSS
+  from the --pn custom property (0-100).
+*/
+
+function paintRange(el) {
+
+    if (!el)
+        return;
+
+    const min = Number(el.min);
+    const max = Number(el.max);
+    const v = Number(el.value);
+
+    el.style.setProperty(
+        "--pn",
+        max > min ? ((v - min) / (max - min)) * 100 : 0
+    );
+
 }
 
 
@@ -138,6 +164,13 @@ document.getElementById("fileInput")
 
 document.getElementById("uploadLabel")
     .addEventListener("click", async e => {
+
+        if (busy) {
+
+            e.preventDefault();
+            return;
+
+        }
 
         if (!window.showOpenFilePicker)
             return;
@@ -205,6 +238,13 @@ async function loadFiles(list) {
         if (!file.type.startsWith("image/"))
             continue;
 
+        /*
+          The same file picked twice would be written twice.
+        */
+
+        if (item.handle && await isDuplicateHandle(item.handle))
+            continue;
+
         const url = URL.createObjectURL(file);
 
         const image = new Image();
@@ -251,6 +291,27 @@ async function loadFiles(list) {
     counter();
 
     setStatus(`${photos.length} photos ready`);
+
+}
+
+
+async function isDuplicateHandle(handle) {
+
+    for (const p of photos) {
+
+        if (!p.handle)
+            continue;
+
+        try {
+
+            if (await p.handle.isSameEntry(handle))
+                return true;
+
+        } catch (_) { }
+
+    }
+
+    return false;
 
 }
 
@@ -507,6 +568,8 @@ function syncRotation() {
 
     document.getElementById("degreeRange").value =
         clamp(settings.rotation, -180, 180);
+
+    paintRange(document.getElementById("degreeRange"));
 
 }
 
@@ -856,13 +919,16 @@ function fitCropImage() {
 
 function createCropBox() {
 
-    const sw = cropStage.clientWidth;
-    const sh = cropStage.clientHeight;
+    /*
+      The default box lives INSIDE the visible image. (It used to
+      be sized from the stage, which for a portrait / rotated image
+      put part of the box outside the picture.)
+    */
 
-    const margin = Math.min(sw, sh) * .18;
+    const b = cropBounds();
 
-    let w = sw - margin * 2;
-    let h = sh - margin * 2;
+    let w = b.r - b.l;
+    let h = b.b - b.t;
 
     if (cropRatio !== "free") {
 
@@ -875,8 +941,8 @@ function createCropBox() {
 
     }
 
-    cropState.x = (sw - w) / 2;
-    cropState.y = (sh - h) / 2;
+    cropState.x = b.l + (b.r - b.l - w) / 2;
+    cropState.y = b.t + (b.b - b.t - h) / 2;
 
     cropState.w = w;
     cropState.h = h;
@@ -922,6 +988,8 @@ function restoreCropFromSettings(crop) {
         0,
         sh - cropState.h
     );
+
+    constrainBox();
 
 }
 
@@ -997,6 +1065,7 @@ cropStage.addEventListener(
         cropState.zoom = next;
 
         constrainImage();
+        constrainBox();
         updateCrop();
         saveCropState();
 
@@ -1024,6 +1093,7 @@ function zoomButton(f) {
     cropState.panY *= f;
 
     constrainImage();
+    constrainBox();
     updateCrop();
     saveCropState();
 
@@ -1033,6 +1103,7 @@ function zoomButton(f) {
 document.getElementById("fitCrop").onclick = () => {
 
     fitCropImage();
+    constrainBox();
     updateCrop();
     saveCropState();
 
@@ -1043,7 +1114,15 @@ cropStage.addEventListener(
     "pointerdown",
     e => {
 
+        /*
+          Toolbar buttons must receive their own click.
+          Capturing the pointer here would redirect the click
+          to the stage and the zoom / fit / close buttons
+          would silently do nothing.
+        */
+
         if (
+            e.target.closest(".crop-toolbar") ||
             e.target.classList.contains("handle") ||
             e.target === cropBox ||
             cropBox.contains(e.target)
@@ -1295,30 +1374,100 @@ function resizeCrop(dx, dy) {
     cropState.w = w;
     cropState.h = h;
 
-    constrainBox();
+    constrainBox(handle);
 
 }
 
 
-function constrainBox() {
+/* area where the crop box may live: visible image ∩ stage */
+
+function cropBounds() {
 
     const sw = cropStage.clientWidth;
     const sh = cropStage.clientHeight;
 
-    cropState.w = clamp(cropState.w, 35, sw);
-    cropState.h = clamp(cropState.h, 35, sh);
+    const scale =
+        cropState.baseScale *
+        cropState.zoom;
 
-    cropState.x = clamp(
-        cropState.x,
-        0,
-        Math.max(0, sw - cropState.w)
-    );
+    const iw = cropImage.naturalWidth * scale;
+    const ih = cropImage.naturalHeight * scale;
 
-    cropState.y = clamp(
-        cropState.y,
-        0,
-        Math.max(0, sh - cropState.h)
-    );
+    const cx = sw / 2 + cropState.panX;
+    const cy = sh / 2 + cropState.panY;
+
+    return {
+        l: Math.max(0, cx - iw / 2),
+        t: Math.max(0, cy - ih / 2),
+        r: Math.min(sw, cx + iw / 2),
+        b: Math.min(sh, cy + ih / 2)
+    };
+
+}
+
+
+/*
+  handle = resize handle in use (so the opposite edge stays put),
+  or null when the box is simply moved / re-fitted.
+*/
+
+function constrainBox(handle = null) {
+
+    const b = cropBounds();
+
+    const min = 35;
+
+    const right = cropState.x + cropState.w;
+    const bottom = cropState.y + cropState.h;
+
+    let maxW = b.r - b.l;
+    let maxH = b.b - b.t;
+
+    if (handle) {
+
+        if (handle.includes("e"))
+            maxW = b.r - cropState.x;
+        else if (handle.includes("w"))
+            maxW = right - b.l;
+
+        if (handle.includes("s"))
+            maxH = b.b - cropState.y;
+        else if (handle.includes("n"))
+            maxH = bottom - b.t;
+
+    }
+
+    maxW = Math.max(1, maxW);
+    maxH = Math.max(1, maxH);
+
+    let w = clamp(cropState.w, Math.min(min, maxW), maxW);
+    let h = clamp(cropState.h, Math.min(min, maxH), maxH);
+
+    if (cropRatio !== "free") {
+
+        const r = Number(cropRatio);
+
+        if (w / h > r)
+            w = h * r;
+        else
+            h = w / r;
+
+    }
+
+    let x = cropState.x;
+    let y = cropState.y;
+
+    if (handle && handle.includes("w"))
+        x = right - w;
+
+    if (handle && handle.includes("n"))
+        y = bottom - h;
+
+    cropState.w = w;
+    cropState.h = h;
+
+    cropState.x = clamp(x, b.l, Math.max(b.l, b.r - w));
+    cropState.y = clamp(y, b.t, Math.max(b.t, b.b - h));
 
 }
 
@@ -1564,6 +1713,11 @@ function renderTransform(img, s, w, h) {
     out.height = rh;
 
     const cxt = out.getContext("2d");
+
+    if (!cxt)
+        throw new Error(
+            "Image is too large to process in this browser"
+        );
 
     cxt.save();
 
@@ -1942,93 +2096,106 @@ async function renderFull(p) {
         throw new Error("Source image is invalid");
 
     /*
-      IMPORTANT:
       Create the full-resolution canvas.
     */
 
-    let out = renderTransform(
+    const full = renderTransform(
         img,
         s,
         img.naturalWidth,
         img.naturalHeight
     );
 
-    if (s.crop)
-        out = cropNormalized(out, s.crop);
+    let out = full;
 
-    if (
-        !out.width ||
-        !out.height
-    )
-        throw new Error("Invalid output dimensions");
+    try {
 
-    /*
-      Prevent browser from exporting
-      an invalid/empty canvas.
-    */
+        if (s.crop) {
 
-    if (
-        out.width < 1 ||
-        out.height < 1
-    )
-        throw new Error("Output canvas is empty");
+            out = cropNormalized(full, s.crop);
+            releaseCanvas(full);
 
-    /*
-      Choose correct MIME.
-    */
+        }
 
-    let mime = p.type;
+        if (
+            !out.width ||
+            !out.height
+        )
+            throw new Error("Invalid output dimensions");
 
-    if (mime === "image/jpg")
-        mime = "image/jpeg";
+        /*
+          Choose correct MIME.
+        */
 
-    if (
-        ![
-            "image/jpeg",
-            "image/png",
-            "image/webp"
-        ].includes(mime)
-    )
-        mime = "image/jpeg";
+        let mime = p.type;
 
-    const quality =
-        mime === "image/png"
-            ? undefined
-            : .94;
+        if (mime === "image/jpg")
+            mime = "image/jpeg";
 
-    /*
-      toBlob with safety checks.
-    */
+        if (
+            ![
+                "image/jpeg",
+                "image/png",
+                "image/webp"
+            ].includes(mime)
+        )
+            mime = "image/jpeg";
 
-    const blob =
-        await canvasToBlobSafe(
-            out,
-            mime,
-            quality
+        const quality =
+            mime === "image/png"
+                ? undefined
+                : .94;
+
+        const blob =
+            await canvasToBlobSafe(
+                out,
+                mime,
+                quality
+            );
+
+        if (!blob)
+            throw new Error("Canvas returned no blob");
+
+        /*
+          Decode the exported blob and make sure it has
+          exactly the size we rendered, before the original
+          file is ever touched.
+        */
+
+        await verifyImageBlob(
+            blob,
+            out.width,
+            out.height
         );
 
-    /*
-      VERY IMPORTANT:
-      Never overwrite the original with
-      an empty/tiny/corrupted blob.
-    */
+        return blob;
 
-    if (!blob)
-        throw new Error("Canvas returned no blob");
+    } finally {
 
-    if (blob.size < 1024)
-        throw new Error(
-            `Exported image is suspiciously small (${blob.size} bytes)`
-        );
+        /*
+          Big canvases are not garbage collected quickly.
+          Free them now so a long batch cannot run out of
+          memory half way through.
+        */
 
-    /*
-      Decode the exported blob before
-      touching the original file.
-    */
+        releaseCanvas(out);
+        releaseCanvas(full);
 
-    await verifyImageBlob(blob);
+    }
 
-    return blob;
+}
+
+
+function releaseCanvas(c) {
+
+    try {
+
+        if (c) {
+            c.width = 0;
+            c.height = 0;
+        }
+
+    } catch (_) { }
 
 }
 
@@ -2114,19 +2281,23 @@ function canvasToBlobSafe(
    VERIFY EXPORTED IMAGE
 ========================================================= */
 
-async function verifyImageBlob(blob) {
+async function verifyImageBlob(blob, width, height) {
 
     if (!blob)
         throw new Error("Missing output blob");
 
-    if (blob.size < 1024)
+    /*
+      A real image is never empty. (The old 1 KB limit
+      rejected perfectly valid small crops.)
+    */
+
+    if (blob.size < 64)
         throw new Error(
             `Invalid output size: ${blob.size} bytes`
         );
 
-    /*
-      Prefer ImageBitmap.
-    */
+    let w = 0;
+    let h = 0;
 
     if ("createImageBitmap" in window) {
 
@@ -2137,17 +2308,10 @@ async function verifyImageBlob(blob) {
             bitmap =
                 await createImageBitmap(blob);
 
-            if (
-                !bitmap.width ||
-                !bitmap.height
-            )
-                throw new Error(
-                    "Output image has invalid dimensions"
-                );
+            w = bitmap.width;
+            h = bitmap.height;
 
             bitmap.close();
-
-            return;
 
         } catch (error) {
 
@@ -2162,35 +2326,128 @@ async function verifyImageBlob(blob) {
 
         }
 
-    }
+    } else {
 
-    /*
-      Fallback for browsers without ImageBitmap.
-    */
+        const url = URL.createObjectURL(blob);
 
-    const url = URL.createObjectURL(blob);
+        try {
 
-    try {
+            const img = new Image();
 
-        const img = new Image();
+            img.src = url;
 
-        img.src = url;
+            await waitImage(img);
 
-        await waitImage(img);
+            w = img.naturalWidth;
+            h = img.naturalHeight;
 
-        if (
-            !img.naturalWidth ||
-            !img.naturalHeight
-        )
+        } catch (error) {
+
             throw new Error(
                 "Exported image could not be decoded"
             );
 
-    } finally {
+        } finally {
 
-        URL.revokeObjectURL(url);
+            URL.revokeObjectURL(url);
+
+        }
 
     }
+
+    if (!w || !h)
+        throw new Error(
+            "Output image has invalid dimensions"
+        );
+
+    if (
+        width && height &&
+        (w !== width || h !== height)
+    )
+        throw new Error(
+            `Exported image is ${w}x${h}, expected ${width}x${height}`
+        );
+
+}
+
+
+/* =========================================================
+   WRITE PERMISSION
+
+   ROOT CAUSE of the intermittent bulk failures:
+   requestPermission() only works while the browser still
+   considers the click "fresh" (transient user activation,
+   a few seconds). The old code asked for permission for
+   each file AFTER rendering it at full resolution, so the
+   request was rejected as soon as rendering took long
+   enough, and every file after that failed.
+
+   Permission is now requested for ALL files up front,
+   straight from the click handler, before any heavy work.
+========================================================= */
+
+async function queryWriteState(handle) {
+
+    if (!handle || !handle.queryPermission)
+        return "granted";
+
+    try {
+
+        return await handle.queryPermission({
+            mode: "readwrite"
+        });
+
+    } catch (_) {
+
+        return "prompt";
+
+    }
+
+}
+
+
+async function requestWriteAccess(list) {
+
+    const handles = list
+        .map(p => p.handle)
+        .filter(Boolean);
+
+    const states = await Promise.all(
+        handles.map(queryWriteState)
+    );
+
+    const pending = handles.filter(
+        (h, i) => states[i] !== "granted"
+    );
+
+    if (!pending.length)
+        return;
+
+    /*
+      Started together, in the same tick, so every request
+      is still inside the user-activation window.
+    */
+
+    await Promise.all(
+        pending.map(async h => {
+
+            try {
+
+                await h.requestPermission({
+                    mode: "readwrite"
+                });
+
+            } catch (error) {
+
+                console.warn(
+                    "Permission request failed",
+                    error
+                );
+
+            }
+
+        })
+    );
 
 }
 
@@ -2209,98 +2466,83 @@ async function replaceFile(
             "File handle unavailable"
         );
 
-    /*
-      Final protection against writing
-      the 700/762 byte corrupted output.
-    */
-
     if (
         !blob ||
-        blob.size < 1024
+        blob.size < 64
     )
         throw new Error(
             `Refusing to write suspicious blob (${blob?.size || 0} bytes)`
         );
 
     /*
-      Validate blob BEFORE touching file.
+      The blob was already decoded and size-checked in
+      renderFull(); it is not decoded a second time here.
     */
 
-    await verifyImageBlob(blob);
+    let permission =
+        await queryWriteState(handle);
 
-    /*
-      Ask permission.
-    */
+    if (permission !== "granted") {
 
-    if (handle.queryPermission) {
-
-        let permission =
-            await handle.queryPermission({
-                mode: "readwrite"
-            });
-
-        if (permission !== "granted") {
+        try {
 
             permission =
                 await handle.requestPermission({
                     mode: "readwrite"
                 });
 
-        }
+        } catch (error) {
 
-        if (permission !== "granted")
             throw new Error(
-                "Write permission denied"
+                "Write permission expired — press Replace again"
             );
+
+        }
 
     }
 
+    if (permission !== "granted")
+        throw new Error(
+            "Write permission denied"
+        );
+
     /*
-      Retry the actual write.
-  
-      This is important because File System
-      Access API can occasionally fail while
-      opening/writing a writable stream.
+      Retry with growing delays: the file can be briefly
+      locked by a viewer, a sync client or an antivirus.
     */
 
     let lastError = null;
 
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    const ATTEMPTS = 4;
+
+    for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
 
         let writable = null;
 
         try {
-
-            /*
-              keepExistingData:false means the output
-              replaces the file contents rather than
-              keeping old bytes behind.
-            */
 
             writable =
                 await handle.createWritable({
                     keepExistingData: false
                 });
 
-            /*
-              Write the COMPLETE Blob.
-            */
-
             await writable.write(blob);
-
-            /*
-              close() must finish the write.
-            */
 
             await writable.close();
 
             writable = null;
 
             /*
-              Give filesystem a moment to settle.
+              Read the file back: the write only counts
+              if the file on disk really is our blob.
             */
 
-            await sleep(120);
+            const written = await handle.getFile();
+
+            if (written.size !== blob.size)
+                throw new Error(
+                    `Written file size mismatch (${written.size} / ${blob.size})`
+                );
 
             return;
 
@@ -2313,10 +2555,6 @@ async function replaceFile(
                 error
             );
 
-            /*
-              Always abort an unfinished writable.
-            */
-
             if (writable) {
 
                 try {
@@ -2325,24 +2563,73 @@ async function replaceFile(
 
             }
 
-            /*
-              Wait before retry.
-            */
-
-            if (attempt < 3)
-                await sleep(250 * attempt);
+            if (attempt < ATTEMPTS)
+                await sleep(300 * attempt * attempt);
 
         }
 
     }
 
     throw new Error(
-        "File write failed after 3 attempts: " +
+        `File write failed after ${ATTEMPTS} attempts: ` +
         (
             lastError?.message ||
             "Unknown filesystem error"
         )
     );
+
+}
+
+
+/* =========================================================
+   BUSY LOCK
+
+   While files are being replaced the lists and controls are
+   locked, so the selection / settings cannot change under
+   the running batch.
+========================================================= */
+
+function setBusyUI(on) {
+
+    document.body.classList.toggle("is-busy", on);
+
+    document
+        .querySelectorAll(".sidebar, .rightbar, .workspace")
+        .forEach(el => {
+            el.inert = on;
+        });
+
+}
+
+
+function nextFrame() {
+
+    return new Promise(resolve =>
+        requestAnimationFrame(() =>
+            setTimeout(resolve, 0)
+        )
+    );
+
+}
+
+
+/* keep `current` pointing at the same photo after removals */
+
+function relocateCurrent(shown) {
+
+    if (!photos.length) {
+
+        current = -1;
+        return;
+
+    }
+
+    const i = shown ? photos.indexOf(shown) : -1;
+
+    if (i >= 0)
+        current = i;
+    else
+        current = clamp(current, 0, photos.length - 1);
 
 }
 
@@ -2375,19 +2662,31 @@ document.getElementById("saveBtn").onclick =
         }
 
         busy = true;
+        setBusyUI(true);
 
         try {
 
             if (isCropOpen())
                 closeCrop();
 
+            /*
+              Ask for permission FIRST, while the click is
+              still fresh.
+            */
+
+            await requestWriteAccess([p]);
+
+            if (await queryWriteState(p.handle) !== "granted")
+                throw new Error("Write permission denied");
+
+            p.replaceError = false;
+            p.errorMessage = "";
+
             setStatus(
                 `Rendering ${p.name}...`
             );
 
-            /*
-              Render + validate first.
-            */
+            await nextFrame();
 
             const blob =
                 await renderFull(p);
@@ -2396,18 +2695,14 @@ document.getElementById("saveBtn").onclick =
                 `Replacing ${p.name}...`
             );
 
-            /*
-              Replace with retry protection.
-            */
-
             await replaceFile(
                 p.handle,
                 blob
             );
 
             /*
-              Only remove the photo AFTER
-              successful write + close.
+              Only remove the photo AFTER the write
+              has been verified.
             */
 
             removePhotoAt(index);
@@ -2449,12 +2744,13 @@ document.getElementById("saveBtn").onclick =
             renderThumbs();
 
             setStatus(
-                `✕ Replace failed: ${p.name}`
+                `✕ Replace failed: ${p.name} — ${p.errorMessage}`
             );
 
         } finally {
 
             busy = false;
+            setBusyUI(false);
 
         }
 
@@ -2474,23 +2770,8 @@ document.getElementById("saveAllBtn").onclick =
         )
             return;
 
-        if (isCropOpen())
-            closeCrop();
-
-        const noHandle =
-            photos.some(p => !p.handle);
-
-        if (noHandle) {
-
-            setStatus(
-                "Some files have no writable handle. Use Chrome/Edge file picker."
-            );
-
-            return;
-
-        }
-
         busy = true;
+        setBusyUI(true);
 
         const progress =
             document.getElementById("progress");
@@ -2498,181 +2779,185 @@ document.getElementById("saveAllBtn").onclick =
         const bar =
             document.getElementById("progressBar");
 
-        progress.style.display = "block";
-        bar.style.width = "0%";
-
-        /*
-          Snapshot the original queue.
-      
-          This fixes the old logic where a failed item
-          was moved around and the batch could stop
-          prematurely.
-        */
-
-        const queue = [...photos];
-
-        const total = queue.length;
-
         let success = 0;
         let failed = 0;
 
-        for (
-            let i = 0;
-            i < queue.length;
-            i++
-        ) {
+        try {
 
-            const p = queue[i];
+            if (isCropOpen())
+                closeCrop();
 
             /*
-              The photo may already have been removed
-              after a previous operation. Make sure it
-              still exists in the current array.
+              Snapshot the queue. Photos opened without a
+              file handle cannot be written: they are
+              flagged instead of blocking the whole batch.
             */
 
-            const index = photos.indexOf(p);
+            const queue = [...photos];
+            const total = queue.length;
 
-            if (index === -1)
-                continue;
+            const writable = queue.filter(p => p.handle);
 
-            try {
+            progress.style.display = "block";
+            bar.style.width = "0%";
 
-                p.replaceError = false;
-                p.errorMessage = "";
+            setStatus("Requesting write access...");
 
-                setStatus(
-                    `Rendering ${i + 1} / ${total}: ${p.name}`
-                );
+            /*
+              Everything that needs the user's click happens
+              HERE, before any slow rendering starts.
+            */
 
-                /*
-                  1. Render.
-                  2. Validate output.
-                */
+            await requestWriteAccess(writable);
 
-                const blob =
-                    await renderFull(p);
+            const shown = photos[current] || null;
 
-                setStatus(
-                    `Replacing ${i + 1} / ${total}: ${p.name}`
-                );
+            for (let i = 0; i < queue.length; i++) {
 
-                /*
-                  3. Write.
-                  4. close().
-                  5. Retry automatically if needed.
-                */
+                const p = queue[i];
 
-                await replaceFile(
-                    p.handle,
-                    blob
-                );
+                const index = photos.indexOf(p);
 
-                /*
-                  ONLY NOW remove from memory.
-                */
+                if (index === -1)
+                    continue;
 
-                URL.revokeObjectURL(p.url);
+                try {
 
-                photos.splice(index, 1);
+                    p.replaceError = false;
+                    p.errorMessage = "";
 
-                success++;
+                    if (!p.handle)
+                        throw new Error(
+                            "Opened without a file handle — add it with the Upload button"
+                        );
 
-                const completed =
-                    success + failed;
+                    setStatus(
+                        `Rendering ${i + 1} / ${total}: ${p.name}`
+                    );
+
+                    /*
+                      Let the browser paint the progress before
+                      the heavy synchronous rendering starts.
+                    */
+
+                    await nextFrame();
+
+                    const blob =
+                        await renderFull(p);
+
+                    setStatus(
+                        `Replacing ${i + 1} / ${total}: ${p.name}`
+                    );
+
+                    await replaceFile(
+                        p.handle,
+                        blob
+                    );
+
+                    /*
+                      ONLY NOW remove from memory.
+                    */
+
+                    try {
+                        URL.revokeObjectURL(p.url);
+                    } catch (_) { }
+
+                    photos.splice(photos.indexOf(p), 1);
+
+                    relocateCurrent(shown);
+
+                    success++;
+
+                } catch (error) {
+
+                    console.error(
+                        `Replace failed: ${p.name}`,
+                        error
+                    );
+
+                    /*
+                      Keep the failed file in the list and
+                      continue with the next one.
+                    */
+
+                    p.replaceError = true;
+                    p.errorMessage =
+                        error.message || "Unknown error";
+
+                    failed++;
+
+                }
 
                 bar.style.width =
                     Math.round(
-                        completed / total * 100
+                        (success + failed) / total * 100
                     ) + "%";
 
                 renderThumbs();
                 counter();
 
-                /*
-                  Small delay helps the filesystem
-                  settle between many writes.
-                */
-
-                await sleep(120);
-
-            } catch (error) {
-
-                console.error(
-                    `Replace failed: ${p.name}`,
-                    error
-                );
-
-                /*
-                  Keep failed file in the list.
-                */
-
-                p.replaceError = true;
-                p.errorMessage =
-                    error.message || "Unknown error";
-
-                failed++;
-
-                const completed =
-                    success + failed;
-
-                bar.style.width =
-                    Math.round(
-                        completed / total * 100
-                    ) + "%";
-
-                renderThumbs();
-                counter();
-
-                /*
-                  IMPORTANT:
-                  Do NOT remove the failed photo.
-                  Do NOT retry endlessly.
-                  Continue with next queue item.
-                */
-
-                await sleep(200);
+                await sleep(80);
 
             }
 
-        }
+            if (photos.length) {
 
-        /*
-          Select first remaining failed file.
-        */
+                current = 0;
 
-        if (photos.length) {
+                loadCurrent();
+                renderThumbs();
 
-            current = 0;
+                const firstError =
+                    photos.find(p => p.errorMessage)?.errorMessage;
 
-            loadCurrent();
-            renderThumbs();
+                setStatus(
+                    `✓ ${success} replaced • ✕ ${failed} failed — failed files kept` +
+                    (firstError ? ` (${firstError})` : "")
+                );
+
+            } else {
+
+                current = -1;
+
+                resetEmptyUI();
+                renderThumbs();
+                counter();
+
+                setStatus(
+                    `✓ Replace All complete — ${success} photos replaced`
+                );
+
+            }
+
+        } catch (error) {
+
+            /*
+              Anything unexpected must still release the
+              lock and report, never leave the app stuck.
+            */
+
+            console.error("Replace All failed:", error);
 
             setStatus(
-                `✓ ${success} replaced • ✕ ${failed} failed — failed files kept`
+                `✕ Replace All stopped: ${error.message || error}`
             );
 
-        } else {
-
-            current = -1;
-
-            resetEmptyUI();
             renderThumbs();
             counter();
 
-            setStatus(
-                `✓ Replace All complete — ${success} photos replaced`
-            );
+        } finally {
+
+            busy = false;
+            setBusyUI(false);
+
+            setTimeout(() => {
+
+                progress.style.display = "none";
+                bar.style.width = "0%";
+
+            }, 1500);
 
         }
-
-        setTimeout(() => {
-
-            progress.style.display = "none";
-            bar.style.width = "0%";
-
-        }, 1500);
-
-        busy = false;
 
     };
 
@@ -2856,3 +3141,5 @@ function esc(s) {
 ========================================================= */
 
 counter();
+
+paintRange(document.getElementById("degreeRange"));
