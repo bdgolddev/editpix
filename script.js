@@ -318,6 +318,9 @@ function renderThumbs() {
             if (busy)
                 return;
 
+            if (isCropOpen())
+                closeCrop();
+
             current = i;
 
             loadCurrent();
@@ -387,26 +390,48 @@ function saveSettings() {
    ROTATION
 ========================================================= */
 
-document.getElementById("rotateLeft").onclick = () => {
+/*
+  Shared tail for every rotate / flip action.
+  Keeps settings, the canvas preview and (if open) the crop stage in sync.
+*/
 
-    settings.rotation -= 90;
+function afterTransformChange() {
 
-    normalizeRotation();
     syncRotation();
     saveSettings();
     render();
+
+    refreshCropIfOpen();
+
+}
+
+
+function quarterTurn(dir) {
+
+    if (isCropOpen())
+        saveCropState();
+
+    settings.rotation += dir * 90;
+
+    settings.crop =
+        remapCropQuarterTurn(settings.crop, dir);
+
+    normalizeRotation();
+    afterTransformChange();
+
+}
+
+
+document.getElementById("rotateLeft").onclick = () => {
+
+    quarterTurn(-1);
 
 };
 
 
 document.getElementById("rotateRight").onclick = () => {
 
-    settings.rotation += 90;
-
-    normalizeRotation();
-    syncRotation();
-    saveSettings();
-    render();
+    quarterTurn(1);
 
 };
 
@@ -420,23 +445,46 @@ document.getElementById("applyDegree").onclick = () => {
     if (!Number.isFinite(n))
         return;
 
+    if (isCropOpen())
+        saveCropState();
+
+    const turns = (n - settings.rotation) / 90;
+
     settings.rotation = n;
 
+    /*
+      A change that is an exact multiple of 90 degrees keeps
+      the crop on the same part of the picture.
+    */
+
+    if (Math.abs(turns - Math.round(turns)) < 1e-6) {
+
+        const t = ((Math.round(turns) % 4) + 4) % 4;
+
+        for (let i = 0; i < t; i++)
+            settings.crop =
+                remapCropQuarterTurn(settings.crop, 1);
+
+    }
+
     normalizeRotation();
-    syncRotation();
-    saveSettings();
-    render();
+    afterTransformChange();
 
 };
 
 
 document.getElementById("degreeRange").oninput = e => {
 
+    if (isCropOpen())
+        saveCropState();
+
     settings.rotation = Number(e.target.value);
 
     syncRotation();
     saveSettings();
     render();
+
+    refreshCropIfOpen(120);
 
 };
 
@@ -465,27 +513,150 @@ function syncRotation() {
 
 document.getElementById("flipH").onclick = () => {
 
+    if (isCropOpen())
+        saveCropState();
+
+    settings.crop = remapCropFlip(settings.crop, "h");
     settings.flipH = !settings.flipH;
 
-    saveSettings();
-    render();
+    afterTransformChange();
 
 };
 
 
 document.getElementById("flipV").onclick = () => {
 
+    if (isCropOpen())
+        saveCropState();
+
+    settings.crop = remapCropFlip(settings.crop, "v");
     settings.flipV = !settings.flipV;
 
-    saveSettings();
-    render();
+    afterTransformChange();
 
 };
 
 
 /* =========================================================
+   CROP <-> TRANSFORM COORDINATE HELPERS
+
+   The crop rectangle is stored normalized (0..1) in the space
+   of the ROTATED / FLIPPED image, which is the exact image the
+   crop stage shows and the exact canvas render() / renderFull()
+   crop. When the transform changes, the rectangle is carried
+   along so it stays on the same part of the picture.
+========================================================= */
+
+function isCropOpen() {
+
+    return cropStage.style.display === "block";
+
+}
+
+
+/* rotate crop rect by 90deg (dir = 1 clockwise, -1 counter) */
+
+function remapCropQuarterTurn(crop, dir) {
+
+    if (!crop)
+        return crop;
+
+    const x = crop.x;
+    const y = crop.y;
+    const w = crop.width;
+    const h = crop.height;
+
+    if (dir > 0)
+        return {
+            x: 1 - (y + h),
+            y: x,
+            width: h,
+            height: w
+        };
+
+    return {
+        x: y,
+        y: 1 - (x + w),
+        width: h,
+        height: w
+    };
+
+}
+
+
+/*
+  Flip is applied in the image's own axes (before rotation),
+  so on screen it mirrors across a line rotated by the current
+  angle. Exact for multiples of 90deg, nearest fit otherwise.
+*/
+
+function remapCropFlip(crop, axis) {
+
+    if (!crop || current < 0 || !photos[current])
+        return crop;
+
+    const img = photos[current].image;
+
+    const rad = settings.rotation * Math.PI / 180;
+
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+
+    const rw =
+        img.naturalWidth * Math.abs(c) +
+        img.naturalHeight * Math.abs(s);
+
+    const rh =
+        img.naturalWidth * Math.abs(s) +
+        img.naturalHeight * Math.abs(c);
+
+    const px = (crop.x + crop.width / 2 - .5) * rw;
+    const py = (crop.y + crop.height / 2 - .5) * rh;
+
+    let lx = px * c + py * s;
+    let ly = -px * s + py * c;
+
+    if (axis === "h")
+        lx = -lx;
+    else
+        ly = -ly;
+
+    const nx = lx * c - ly * s;
+    const ny = lx * s + ly * c;
+
+    const cx = nx / rw + .5;
+    const cy = ny / rh + .5;
+
+    return {
+        x: clamp(cx - crop.width / 2, 0, 1 - crop.width),
+        y: clamp(cy - crop.height / 2, 0, 1 - crop.height),
+        width: crop.width,
+        height: crop.height
+    };
+
+}
+
+
+let cropRefreshTimer = null;
+
+function refreshCropIfOpen(delay = 0) {
+
+    if (!isCropOpen())
+        return;
+
+    clearTimeout(cropRefreshTimer);
+
+    cropRefreshTimer = setTimeout(() => {
+        openCrop();
+    }, delay);
+
+}
+
+
+/* =========================================================
    CROP
 ========================================================= */
+
 
 document.querySelectorAll(".ratio").forEach(btn => {
 
@@ -537,23 +708,89 @@ let cropState = {
 document.getElementById("startCrop").onclick = openCrop;
 
 
-function openCrop() {
+let cropOpenToken = 0;
+let cropSourceUrl = null;
+
+
+async function openCrop() {
 
     if (current < 0)
         return;
 
-    cropStage.style.display = "block";
-    canvas.style.visibility = "hidden";
+    const token = ++cropOpenToken;
+
+    clearTimeout(cropRefreshTimer);
 
     const p = photos[current];
 
-    cropImage.src = p.url;
+    let url = null;
 
-    cropState.zoom = 1;
-    cropState.panX = 0;
-    cropState.panY = 0;
+    try {
 
-    setTimeout(() => {
+        /*
+          ROOT-CAUSE FIX:
+          The crop stage must show the SAME image that render()
+          and renderFull() crop, i.e. the rotated / flipped image,
+          not the untouched original file. Crop coordinates are
+          therefore always in rotated-image space.
+        */
+
+        const max = 1500;
+
+        const sc = Math.min(
+            1,
+            max / Math.max(
+                p.image.naturalWidth,
+                p.image.naturalHeight
+            )
+        );
+
+        const out = renderTransform(
+            p.image,
+            settings,
+            Math.max(1, Math.round(p.image.naturalWidth * sc)),
+            Math.max(1, Math.round(p.image.naturalHeight * sc))
+        );
+
+        const blob =
+            await canvasToBlobSafe(out, "image/png");
+
+        if (token !== cropOpenToken || photos[current] !== p)
+            return;
+
+        url = URL.createObjectURL(blob);
+
+        cropStage.style.display = "block";
+
+        await new Promise((resolve, reject) => {
+
+            cropImage.onload = resolve;
+
+            cropImage.onerror = () =>
+                reject(new Error("Crop image failed to load"));
+
+            cropImage.src = url;
+
+        });
+
+        if (token !== cropOpenToken || photos[current] !== p) {
+
+            URL.revokeObjectURL(url);
+            return;
+
+        }
+
+        if (cropSourceUrl)
+            URL.revokeObjectURL(cropSourceUrl);
+
+        cropSourceUrl = url;
+        url = null;
+
+        canvas.style.visibility = "hidden";
+
+        cropState.zoom = 1;
+        cropState.panX = 0;
+        cropState.panY = 0;
 
         fitCropImage();
         createCropBox();
@@ -564,11 +801,27 @@ function openCrop() {
         constrainImage();
         updateCrop();
 
-    }, 30);
+        setStatus(
+            "Crop mode • Mouse wheel to zoom • Drag to move"
+        );
 
-    setStatus(
-        "Crop mode • Mouse wheel to zoom • Drag to move"
-    );
+    } catch (error) {
+
+        console.error("Open crop failed:", error);
+
+        if (url)
+            URL.revokeObjectURL(url);
+
+        if (token === cropOpenToken) {
+
+            cropStage.style.display = "none";
+            canvas.style.visibility = "visible";
+
+            setStatus("Unable to open crop");
+
+        }
+
+    }
 
 }
 
@@ -1126,6 +1379,20 @@ function saveCropState() {
     if (current < 0 || !photos[current])
         return;
 
+    if (!isCropOpen())
+        return;
+
+    /*
+      Normalize against the image shown in the crop stage
+      (the rotated image), not the original source image.
+    */
+
+    const imgW = cropImage.naturalWidth;
+    const imgH = cropImage.naturalHeight;
+
+    if (!imgW || !imgH)
+        return;
+
     const p = photos[current];
 
     const scale =
@@ -1140,11 +1407,8 @@ function saveCropState() {
         cropStage.clientHeight / 2 +
         cropState.panY;
 
-    const imageW =
-        cropImage.naturalWidth * scale;
-
-    const imageH =
-        cropImage.naturalHeight * scale;
+    const imageW = imgW * scale;
+    const imageH = imgH * scale;
 
     const imageLeft = imageCX - imageW / 2;
     const imageTop = imageCY - imageH / 2;
@@ -1158,29 +1422,22 @@ function saveCropState() {
     let sw = cropState.w / scale;
     let sh = cropState.h / scale;
 
-    sx = clamp(sx, 0, p.image.naturalWidth);
-    sy = clamp(sy, 0, p.image.naturalHeight);
+    sx = clamp(sx, 0, imgW);
+    sy = clamp(sy, 0, imgH);
 
-    sw = Math.min(
-        sw,
-        p.image.naturalWidth - sx
-    );
-
-    sh = Math.min(
-        sh,
-        p.image.naturalHeight - sy
-    );
+    sw = Math.min(sw, imgW - sx);
+    sh = Math.min(sh, imgH - sy);
 
     if (sw <= 0 || sh <= 0)
         return;
 
     p.settings.crop = {
 
-        x: sx / p.image.naturalWidth,
-        y: sy / p.image.naturalHeight,
+        x: sx / imgW,
+        y: sy / imgH,
 
-        width: sw / p.image.naturalWidth,
-        height: sh / p.image.naturalHeight
+        width: sw / imgW,
+        height: sh / imgH
 
     };
 
@@ -1196,8 +1453,11 @@ document.getElementById("cancelCrop")
 
 function closeCrop() {
 
+    cropOpenToken++;
+    clearTimeout(cropRefreshTimer);
+
     if (
-        cropStage.style.display !== "none" &&
+        isCropOpen() &&
         current >= 0
     )
         saveCropState();
@@ -1208,6 +1468,15 @@ function closeCrop() {
     cropState.dragging = false;
     cropState.draggingBox = false;
     cropState.resizing = false;
+
+    if (cropSourceUrl) {
+
+        URL.revokeObjectURL(cropSourceUrl);
+        cropSourceUrl = null;
+
+    }
+
+    cropImage.removeAttribute("src");
 
     render();
 
@@ -1646,6 +1915,8 @@ document.getElementById("resetBtn").onclick = () => {
     syncRotation();
 
     render();
+
+    refreshCropIfOpen();
 
     setStatus("↻ Reset");
 
@@ -2107,14 +2378,8 @@ document.getElementById("saveBtn").onclick =
 
         try {
 
-            if (
-                cropStage.style.display !== "none"
-            ) {
-
-                saveCropState();
+            if (isCropOpen())
                 closeCrop();
-
-            }
 
             setStatus(
                 `Rendering ${p.name}...`
@@ -2209,14 +2474,8 @@ document.getElementById("saveAllBtn").onclick =
         )
             return;
 
-        if (
-            cropStage.style.display !== "none"
-        ) {
-
-            saveCropState();
+        if (isCropOpen())
             closeCrop();
-
-        }
 
         const noHandle =
             photos.some(p => !p.handle);
